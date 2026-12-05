@@ -1608,11 +1608,20 @@
       document.getElementById('sidebar-overlay').classList.remove('show');
     }
 
-    function toggleTheme() {
-      document.body.classList.toggle('dark-mode');
-      document.querySelector('[title="Toggle Theme"]').textContent =
-        document.body.classList.contains('dark-mode') ? '☀️' : '🌙';
+    function applyTheme(dark) {
+      document.body.classList.toggle('dark-mode', dark);
+      document.querySelectorAll('[title="Toggle Theme"]').forEach(b => b.textContent = dark ? '☀️' : '🌙');
     }
+    function toggleTheme() {
+      const dark = !document.body.classList.contains('dark-mode');
+      applyTheme(dark);
+      try { localStorage.setItem('mm_theme', dark ? 'dark' : 'light'); } catch {}
+    }
+    // remember the choice across refreshes (falls back to the OS setting)
+    document.addEventListener('DOMContentLoaded', () => {
+      let t = null; try { t = localStorage.getItem('mm_theme'); } catch {}
+      applyTheme(t ? t === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches);
+    });
 
 
     /* ─────────────────────────────────────────────

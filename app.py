@@ -319,6 +319,9 @@ CLIENT_RETRY_HINTS = [
     "signature",
     "nsig",
     "player response",
+    "needs to be reloaded",      # transient YouTube hiccup
+    "http error 5",              # 500/502/503 from the site
+    "timed out",
 ]
 
 
@@ -356,7 +359,9 @@ def extract_info_robust(url: str, opts: dict, download: bool = False):
             return ydl.extract_info(url, download=download)
 
     last_error: Optional[Exception] = None
-    for clients in YOUTUBE_CLIENT_FALLBACK_CHAIN:
+    # Two passes: YouTube sometimes fails every client once for a moment
+    # ("page needs to be reloaded") and works on a second try.
+    for clients in YOUTUBE_CLIENT_FALLBACK_CHAIN + [None]:
         attempt = dict(opts)
         if clients is not None:
             attempt["extractor_args"] = {"youtube": {"player_client": clients}}
@@ -930,10 +935,25 @@ def video_info(req: VideoInfoRequest):
 
 
 # ── Start download ────────────────────────────
+VIDEO_FORMATS = {"mp4", "mkv", "webm", "mov", "avi", "flv"}
+
+
+def validate_download_request(urls: List[str], fmt: str, quality: str) -> None:
+    """Reject bad input up front with a clear message (instead of a slow,
+    confusing failure inside yt-dlp)."""
+    if not urls:
+        raise HTTPException(400, "At least one URL is required")
+    for u in urls:
+        assert_public_http_url(u)
+    if fmt.lower() not in VIDEO_FORMATS | AUDIO_FORMATS:
+        raise HTTPException(400, f"Unsupported format '{fmt}'")
+    if quality != "best" and quality not in QUALITY_HEIGHT:
+        raise HTTPException(400, f"Unsupported quality '{quality}'")
+
+
 @app.post("/api/download")
 def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
-    if not req.urls:
-        raise HTTPException(400, "At least one URL is required")
+    validate_download_request(req.urls, req.format, req.quality)
 
     job_id  = create_job(req.tab)
     out_dir = job_dir(job_id)
@@ -1005,9 +1025,11 @@ async def convert_video(
     if output_format not in AUDIO_FORMATS:
         raise HTTPException(400, f"Unsupported output format '{output_format}'")
 
+    url = normalize_url(url)
+    if url and not (file and file.filename):
+        assert_public_http_url(url)
     job_id  = create_job("convert")
     out_dir = job_dir(job_id)
-    url     = normalize_url(url)
 
     input_path: Optional[Path] = None
     if file and file.filename:
@@ -1120,6 +1142,7 @@ def playlist_download(req: PlaylistDownloadRequest,
                        background_tasks: BackgroundTasks):
     if not req.urls:
         raise HTTPException(400, "No videos selected")
+    validate_download_request(req.urls, req.format, req.quality)
 
     job_id  = create_job("playlist")
     out_dir = job_dir(job_id)

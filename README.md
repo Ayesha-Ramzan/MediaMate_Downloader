@@ -200,3 +200,17 @@ To update yt-dlp after deployment:
 ---
 
 **Happy downloading! 🎉**
+
+---
+
+## v3.0 — Fix notes & how to run
+
+**Run locally:** `pip install -r requirements.txt` (needs `ffmpeg` and `deno` or `node` installed), then `python app.py` and open http://localhost:8000 — the backend serves the app itself.
+
+**Why downloads used to fail:** the old code forced YouTube's `android_vr` client first, which now returns HTTP 403. v3 uses yt-dlp's defaults and falls back through other clients, merges with FFmpeg, and zips multi-file results.
+
+**Keep yt-dlp updated** (`pip install -U "yt-dlp[default,curl-cffi]"`) — an old version is the most common reason downloads break. The app warns when it is >45 days old.
+
+**On cloud hosts (Render etc.)** YouTube often shows "Sign in to confirm you're not a bot" for datacenter IPs. Export a `cookies.txt` from a logged-in browser and add it as a Render secret file `/etc/secrets/cookies.txt`, or set the `COOKIES_TXT` env var to its text (see app.py). Locally this is not needed.
+
+**Frontend on Vercel:** open the site once with `?api=https://YOUR-BACKEND-URL` to set the backend address. DRM-protected / private videos cannot be downloaded.

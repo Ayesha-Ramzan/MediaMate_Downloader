@@ -9,23 +9,24 @@ import shutil
 import re
 import logging
 import mimetypes
+import socket
+import ipaddress
 import urllib.request
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional, List
 from datetime import datetime, timezone
+from urllib.parse import urljoin, urlparse
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 # ─────────────────────────────────────────────
 #  LOGGING
-#  Silent `except: pass` blocks hide real failures. This gives you
-#  actual visibility into per-item failures (e.g. image_worker skips)
-#  without crashing the batch job that contains them.
 # ─────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -33,27 +34,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mediamate")
 
+APP_VERSION = "3.0.0"
+
 # ─────────────────────────────────────────────
 #  APP SETUP
 # ─────────────────────────────────────────────
-app = FastAPI(title="Video Downloader API", version="2.2.0")
+app = FastAPI(title="MediaMate Downloader API", version=APP_VERSION)
+
 
 # ── CORS ──────────────────────────────────────
-# CORS origins are configurable via environment variable.
-# Format: comma-separated list of origins (e.g., "https://example.com,http://localhost:3000")
-# Defaults include localhost for local development.
+# The API has no cookie/session auth, so it is safe (and far less
+# error-prone) to accept any origin by default. Previously only localhost
+# was allowed unless ALLOWED_ORIGINS was set exactly right, which made the
+# deployed frontend (Vercel) silently fail every request with a CORS error.
+# Set ALLOWED_ORIGINS="https://a.com,https://b.com" to lock it down.
 def get_allowed_origins() -> List[str]:
-    env_origins = os.environ.get("ALLOWED_ORIGINS", "")
-    default_origins = [
-        "http://localhost:3000",
-        "http://localhost:8000",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:8000",
-    ]
+    raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
+    if not raw or raw == "*":
+        return ["*"]
+    # strip trailing slashes: "https://x.vercel.app/" never matches the
+    # browser's Origin header ("https://x.vercel.app")
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
 
-    if env_origins:
-        return [origin.strip() for origin in env_origins.split(",")]
-    return default_origins
 
 ALLOWED_ORIGINS = get_allowed_origins()
 logger.info(f"CORS allowed origins: {ALLOWED_ORIGINS}")
@@ -61,7 +63,7 @@ logger.info(f"CORS allowed origins: {ALLOWED_ORIGINS}")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
+    allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["Content-Disposition", "Content-Length"],
@@ -69,84 +71,117 @@ app.add_middleware(
 
 # ─────────────────────────────────────────────
 #  DIRECTORIES
-#  Storage location is configurable via BASE_DIR env var.
-#  On Render (free tier), uses /tmp/mediamate (ephemeral).
+#  Every job gets its own sub-folder, so files from different jobs never
+#  collide and a finished job can be zipped / cleaned up as one unit.
 # ─────────────────────────────────────────────
-def get_base_dir() -> Path:
-    if os.environ.get("ENVIRONMENT") == "production":
-        base = Path(os.environ.get("BASE_DIR", "/tmp/mediamate"))
-    else:
-        base = Path(os.environ.get("BASE_DIR", "/tmp/mediamate"))
-    return base
-
-BASE_DIR      = get_base_dir()
+BASE_DIR      = Path(os.environ.get("BASE_DIR", "/tmp/mediamate"))
 DOWNLOADS_DIR = BASE_DIR / "Downloads"
 UPLOADS_DIR   = BASE_DIR / "Uploads"
-
-VIDEOS_DIR    = DOWNLOADS_DIR
-MUSIC_DIR     = DOWNLOADS_DIR
-IMAGES_DIR    = DOWNLOADS_DIR
-CONVERTED_DIR = DOWNLOADS_DIR
 
 for d in [DOWNLOADS_DIR, UPLOADS_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
 logger.info(f"Storage base directory: {BASE_DIR}")
 
-# ─────────────────────────────────────────────
-#  YOUTUBE COOKIES (Render Secret File)
-#  Render mounts secret files read-only at /etc/secrets/<filename>,
-#  but yt-dlp needs to write/update the cookies file during use —
-#  so we copy it into a writable location first.
-# ─────────────────────────────────────────────
-import shutil as _shutil
+if not shutil.which("ffmpeg"):
+    logger.warning("ffmpeg was NOT found on PATH — merging video+audio, audio "
+                   "extraction and format conversion will fail. Install ffmpeg.")
 
+
+def job_dir(job_id: str) -> Path:
+    d = DOWNLOADS_DIR / job_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# ─────────────────────────────────────────────
+#  COOKIES (optional — needed for age-restricted / bot-checked / private
+#  content, and often for YouTube when running from a datacenter IP)
+#   • Render secret file:  /etc/secrets/cookies.txt
+#   • or env var COOKIES_TXT containing the Netscape cookies.txt text
+#  yt-dlp rewrites the cookie file while running, so we keep a writable copy.
+# ─────────────────────────────────────────────
 COOKIES_PATH = BASE_DIR / "cookies.txt"
 _render_secret_cookies = Path("/etc/secrets/cookies.txt")
 
+
 def setup_cookies():
-    if _render_secret_cookies.exists():
-        _shutil.copyfile(_render_secret_cookies, COOKIES_PATH)
+    try:
+        if _render_secret_cookies.exists():
+            shutil.copyfile(_render_secret_cookies, COOKIES_PATH)
+        elif os.environ.get("COOKIES_TXT", "").strip():
+            COOKIES_PATH.write_text(os.environ["COOKIES_TXT"], encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"Could not set up cookies: {e}")
+
 
 setup_cookies()
 
-# Log the yt-dlp version at startup — this is the #1 cause of "Requested
-# format is not available" errors on YouTube (an outdated yt-dlp doesn't
-# know about YouTube's latest player/streaming changes), so it should be
-# visible in your logs immediately instead of only discoverable via /api/info.
 try:
     _ver = subprocess.run(["yt-dlp", "--version"], capture_output=True,
                           text=True, timeout=10).stdout.strip()
-    logger.info(f"yt-dlp version at startup: {_ver}")
+    logger.info(f"yt-dlp version at startup: {_ver or yt_dlp.version.__version__}")
 except Exception:
-    logger.warning("Could not determine yt-dlp version at startup")
+    logger.info(f"yt-dlp (module) version: {yt_dlp.version.__version__}")
+
+# ─────────────────────────────────────────────
+#  JS RUNTIME for YouTube
+#  Current YouTube needs a JavaScript runtime (deno / node / bun) for yt-dlp
+#  to solve its signature challenges. Without one, many videos only expose
+#  low-quality or no formats at all ("Requested format is not available").
+# ─────────────────────────────────────────────
+def detect_js_runtimes() -> dict:
+    found = {}
+    for name in ("deno", "node", "bun", "quickjs"):
+        path = shutil.which(name)
+        if path:
+            found[name] = {"path": path}
+    return found
+
+
+JS_RUNTIMES = detect_js_runtimes()
+_age = None
+try:
+    _y, _m, _d = (int(x) for x in yt_dlp.version.__version__.split(".")[:3])
+    _age = (datetime.now(timezone.utc).date() - datetime(_y, _m, _d).date()).days
+except Exception:
+    pass
+if _age is not None and _age > 45:
+    logger.warning(f"yt-dlp {yt_dlp.version.__version__} is {_age} days old. Downloads "
+                   f"(especially YouTube) may fail — run: pip install -U \"yt-dlp[default]\"")
+if JS_RUNTIMES:
+    logger.info(f"JS runtimes available to yt-dlp: {list(JS_RUNTIMES)}")
+else:
+    logger.warning("No JS runtime (deno/node/bun) found — YouTube downloads may "
+                   "be limited. Install deno or node >= 20.")
 
 # ─────────────────────────────────────────────
 #  IN-MEMORY JOB STORE
-#  Jobs live only as long as the process does.
-#  No persistence — jobs are lost on restart.
 # ─────────────────────────────────────────────
 jobs: dict = {}
 
-JOB_TTL_SECONDS = 2 * 60 * 60   # drop finished jobs after 2 hours
-MAX_JOBS        = 200           # hard ceiling regardless of age
+JOB_TTL_SECONDS = 2 * 60 * 60   # drop finished jobs (and their files) after 2 hours
+MAX_JOBS        = 200
 
 TERMINAL_STATUSES = {"done", "error", "cancelled"}
 
 
+def _remove_job_files(job_id: str) -> None:
+    shutil.rmtree(DOWNLOADS_DIR / job_id, ignore_errors=True)
+    for p in UPLOADS_DIR.glob(f"{job_id}_*"):
+        p.unlink(missing_ok=True)
+
+
 def cleanup_old_jobs() -> None:
-    """Evict stale terminal jobs."""
+    """Evict stale terminal jobs together with their files on disk."""
     now = datetime.now(timezone.utc)
     stale_ids = []
 
     for jid, job in jobs.items():
         if job.get("status") not in TERMINAL_STATUSES:
             continue
-        created_raw = job.get("created_at")
-        if not created_raw:
-            continue
         try:
-            created = datetime.fromisoformat(created_raw)
+            created = datetime.fromisoformat(job.get("created_at", ""))
         except ValueError:
             continue
         if (now - created).total_seconds() > JOB_TTL_SECONDS:
@@ -154,6 +189,7 @@ def cleanup_old_jobs() -> None:
 
     for jid in stale_ids:
         jobs.pop(jid, None)
+        _remove_job_files(jid)
 
     if len(jobs) > MAX_JOBS:
         overflow = len(jobs) - MAX_JOBS
@@ -163,36 +199,44 @@ def cleanup_old_jobs() -> None:
         )
         for j in oldest_terminal[:overflow]:
             jobs.pop(j["id"], None)
+            _remove_job_files(j["id"])
 
+
+def sweep_orphan_dirs() -> None:
+    """On startup, delete leftovers from a previous run (jobs are in memory
+    only, so any old job folder is unreachable)."""
+    cutoff = datetime.now().timestamp() - JOB_TTL_SECONDS
+    for d in list(DOWNLOADS_DIR.iterdir()) + list(UPLOADS_DIR.iterdir()):
+        try:
+            if d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True) if d.is_dir() else d.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+sweep_orphan_dirs()
 
 # ─────────────────────────────────────────────
-#  SUPPORTED SOURCES (informational only — yt-dlp
-#  auto-detects the right extractor from the URL,
-#  so no special-casing is needed anywhere else in
-#  the app. This list is just used for the friendly
-#  "/api/info" response and docs.)
-#  Includes: YouTube, TikTok, Instagram, Twitter/X,
-#  Facebook, Vimeo, LinkedIn (public post videos only).
+#  SUPPORTED SOURCES (informational only — yt-dlp supports ~1800 sites and
+#  picks the extractor from the URL automatically)
 # ─────────────────────────────────────────────
 SUPPORTED_SOURCES = [
     "youtube", "tiktok", "instagram", "twitter", "facebook", "vimeo", "linkedin",
+    "reddit", "soundcloud", "dailymotion", "twitch", "pinterest", "bilibili",
+    "and 1800+ more sites supported by yt-dlp",
 ]
 
-# Substrings yt-dlp tends to surface in DownloadError messages when a video
-# sits behind a login wall or a private/restricted feed. LinkedIn's extractor
-# only supports public post videos, so private/login-gated LinkedIn videos
-# will typically trip one of these.
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def clean_text(s: str) -> str:
+    return ANSI_RE.sub("", s or "")
+
+
 LOGIN_REQUIRED_HINTS = [
-    "login required",
-    "requires login",
-    "log in",
-    "sign in",
-    "private video",
-    "private profile",
-    "authentication",
-    "cookies",
-    "this post is not available",
-    "not available on this app",
+    "login required", "requires login", "log in", "sign in", "private video",
+    "private profile", "authentication", "cookies", "this post is not available",
+    "not available on this app", "members-only", "age-restricted",
 ]
 
 
@@ -201,101 +245,168 @@ def is_login_required_error(error_message: str) -> bool:
     return any(hint in msg for hint in LOGIN_REQUIRED_HINTS)
 
 
-# Substring that specifically identifies the "no matching format" failure
-# mode (as opposed to login/permission errors, network errors, etc.) so we
-# know when it's worth retrying with a different YouTube player client
-# rather than giving up immediately.
-FORMAT_UNAVAILABLE_HINTS = [
-    "requested format is not available",
-    "no video formats found",
-    "unable to extract",
-]
-
-
-def is_format_unavailable_error(error_message: str) -> bool:
-    msg = (error_message or "").lower()
-    return any(hint in msg for hint in FORMAT_UNAVAILABLE_HINTS)
-
-
 def friendly_extractor_error(url: str, error_message: str) -> str:
-    """
-    Turn a raw yt-dlp error into a clearer message for the user, with a
-    LinkedIn-specific hint since its extractor only covers public posts.
-    """
-    if is_login_required_error(error_message):
+    """Turn a raw yt-dlp error into something a normal user can act on."""
+    raw = clean_text(error_message).strip()
+    if raw.startswith("ERROR: "):
+        raw = raw[7:]
+    low = raw.lower()
+
+    if "not a bot" in low or "confirm you" in low:
+        return ("YouTube is asking this server to prove it's not a bot (this "
+                "happens a lot on cloud/datacenter IPs). Add a cookies.txt "
+                "(see README → 'YouTube cookies') or run the app on your own "
+                "computer.")
+    if is_login_required_error(low):
         if "linkedin" in url.lower():
             return ("This LinkedIn video is private or requires login and "
                     "can't be downloaded.")
-        return "This video is private or requires login and can't be downloaded."
-    return f"Could not process this URL: {error_message[:300]}"
+        return ("This video is private, age-restricted or needs a login. "
+                "Add a cookies.txt (see README) to download it.")
+    if "unsupported url" in low:
+        return ("This link isn't a downloadable video/audio page. For "
+                "pictures use the Images tab.")
+    if "http error 403" in low or "forbidden" in low:
+        return ("The site refused the download (HTTP 403). Update yt-dlp "
+                "(Settings → Update yt-dlp) and try again.")
+    if "ffmpeg" in low and ("not found" in low or "not installed" in low):
+        return "FFmpeg is not installed on the server, so this file can't be processed."
+    return f"Could not process this URL: {raw[:300]}"
 
 
 def is_youtube_url(url: str) -> bool:
-    return any(s in url for s in ["youtube.com", "youtu.be"])
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith("youtube.com") or host.endswith("youtu.be") \
+        or host.endswith("youtube-nocookie.com")
 
 
 # ─────────────────────────────────────────────
 #  YOUTUBE CLIENT FALLBACK CHAIN
 #
-#  Root-cause fix for "Requested format is not available" on YouTube
-#  (very common on Shorts): YouTube periodically breaks format extraction
-#  for specific "innertube" player clients while leaving others working.
-#  Previously the app hardcoded a single client pair (mweb + web_safari)
-#  and simply failed if that pair didn't work for a given video. Now we
-#  try a sequence of client combinations and only surface an error once
-#  every option has been exhausted.
+#  ROOT CAUSE of "nothing downloads": the old code FORCED `android_vr` as
+#  the first player client. YouTube now serves 403-protected stream URLs
+#  to that client, so every single download died with "HTTP Error 403:
+#  Forbidden" even though plain `yt-dlp <url>` worked fine.
+#
+#  Now: first try yt-dlp's own default client selection (which is kept
+#  up-to-date by the yt-dlp maintainers), and only if that fails with a
+#  client-specific problem do we try other clients, one by one.
 # ─────────────────────────────────────────────
 YOUTUBE_CLIENT_FALLBACK_CHAIN = [
-    ["android_vr"],          # confirmed working via local `yt-dlp -F` test for
-                              # Shorts that fail on other clients - try first
-    ["mweb", "web_safari"],
-    ["android"],
+    None,                       # yt-dlp's default (best, always tried first)
+    ["tv"],
+    ["mweb"],
+    ["web_embedded"],
+    ["web_safari"],
     ["ios"],
-    ["tv_embedded"],
-    None,  # None = don't set extractor_args at all, let yt-dlp use its own default
+    ["android_vr"],
+]
+
+# Errors that can be client-specific, so trying another client may help.
+# (Real "private video" / "video unavailable" errors are NOT here — retrying
+#  can't fix those, so they fail fast.)
+CLIENT_RETRY_HINTS = [
+    "requested format is not available",
+    "no video formats found",
+    "only images are available",
+    "http error 403",
+    "forbidden",
+    "unable to download video data",
+    "unable to extract",
+    "not a bot",
+    "confirm your age",
+    "po token",
+    "signature",
+    "nsig",
+    "player response",
 ]
 
 
-def extract_info_robust(url: str, base_opts: dict, download: bool = False):
-    """
-    Try extracting info (optionally downloading) for a URL, retrying across
-    several YouTube player clients when the failure looks like a
-    format-availability problem. For non-YouTube URLs this just makes a
-    single attempt with base_opts, matching the previous behavior.
+def should_try_next_client(error_message: str) -> bool:
+    msg = clean_text(error_message).lower()
+    return any(h in msg for h in CLIENT_RETRY_HINTS)
 
-    Raises the last yt_dlp.utils.DownloadError encountered if every
-    attempt fails.
+
+def base_ydl_opts() -> dict:
+    """Options shared by every yt-dlp call."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "socket_timeout": 30,
+        # lets yt-dlp fetch its small YouTube JS-solver script if the
+        # `yt-dlp-ejs` pip package isn't installed
+        "remote_components": {"ejs:github"},
+    }
+    if JS_RUNTIMES:
+        opts["js_runtimes"] = JS_RUNTIMES
+    if COOKIES_PATH.exists():
+        opts["cookiefile"] = str(COOKIES_PATH)
+    return opts
+
+
+def extract_info_robust(url: str, opts: dict, download: bool = False):
+    """
+    Extract (and optionally download) a URL.
+    Non-YouTube URLs: single attempt.
+    YouTube: walk the client fallback chain on client-specific failures.
     """
     if not is_youtube_url(url):
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=download)
 
     last_error: Optional[Exception] = None
     for clients in YOUTUBE_CLIENT_FALLBACK_CHAIN:
-        opts = dict(base_opts)
+        attempt = dict(opts)
         if clients is not None:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            attempt["extractor_args"] = {"youtube": {"player_client": clients}}
         else:
-            opts.pop("extractor_args", None)
+            attempt.pop("extractor_args", None)
 
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with yt_dlp.YoutubeDL(attempt) as ydl:
                 return ydl.extract_info(url, download=download)
         except yt_dlp.utils.DownloadError as e:
             last_error = e
-            if is_format_unavailable_error(str(e)):
-                logger.warning(
-                    f"YouTube client {clients} failed for {url} "
-                    f"(format unavailable), trying next fallback..."
-                )
+            if should_try_next_client(str(e)):
+                logger.warning(f"YouTube client {clients or 'default'} failed "
+                               f"for {url}: {clean_text(str(e))[:160]} — trying next")
                 continue
-            # Not a format-availability error (e.g. private video, login
-            # required, network error) — retrying with a different client
-            # won't help, so fail fast instead of burning through the chain.
             raise
 
-    # Exhausted every client in the chain — surface the last real error.
     raise last_error
+
+
+# ─────────────────────────────────────────────
+#  URL SAFETY / NORMALISATION
+# ─────────────────────────────────────────────
+def normalize_url(url: str) -> str:
+    url = (url or "").strip()
+    if url and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+        url = "https://" + url.lstrip("/")
+    return url
+
+
+def assert_public_http_url(url: str) -> None:
+    """Block server-side fetches of localhost / private networks (SSRF)."""
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise HTTPException(400, "Please enter a full link starting with http:// or https://")
+    if os.environ.get("ALLOW_PRIVATE_URLS") == "1":
+        return
+    try:
+        infos = socket.getaddrinfo(p.hostname, None)
+    except socket.gaierror:
+        raise HTTPException(400, f"Could not find the website '{p.hostname}'. Check the link.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            raise HTTPException(400, "That address points to a private network and can't be fetched.")
+
+
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 
 
 # ─────────────────────────────────────────────
@@ -312,6 +423,11 @@ class DownloadRequest(BaseModel):
     keep_original: bool = True
     audio_quality: str = "192"
 
+    @field_validator("urls")
+    @classmethod
+    def _clean_urls(cls, v):
+        return [normalize_url(u) for u in v if (u or "").strip()]
+
 
 class PlaylistInfoRequest(BaseModel):
     url: str
@@ -325,6 +441,11 @@ class PlaylistDownloadRequest(BaseModel):
     subtitle_lang: str = "none"
     skip_downloaded: bool = False
 
+    @field_validator("urls")
+    @classmethod
+    def _clean_urls(cls, v):
+        return [normalize_url(u) for u in v if (u or "").strip()]
+
 
 class ExtractImagesRequest(BaseModel):
     url: str
@@ -335,6 +456,7 @@ class ImageDownloadRequest(BaseModel):
     format: str = "jpg"
     rename_prefix: str = "image"
     as_zip: bool = True
+    referer: str = ""
 
 
 class VideoInfoRequest(BaseModel):
@@ -346,7 +468,7 @@ class VideoInfoRequest(BaseModel):
 # ─────────────────────────────────────────────
 def create_job(type_: str = "video") -> str:
     cleanup_old_jobs()
-    job_id = str(uuid.uuid4())[:8]
+    job_id = uuid.uuid4().hex[:12]
     jobs[job_id] = {
         "id": job_id,
         "type": type_,
@@ -365,8 +487,77 @@ def create_job(type_: str = "video") -> str:
 
 
 def update_job(job_id: str, **kwargs):
-    if job_id in jobs:
-        jobs[job_id].update(kwargs)
+    job = jobs.get(job_id)
+    if not job:
+        return
+    # once cancelled, a late worker update must not resurrect the job
+    if job.get("status") == "cancelled":
+        kwargs.pop("status", None)
+    job.update(kwargs)
+
+
+def safe_name(label: str, default: str = "download") -> str:
+    label = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", label or "").strip(" .")
+    return label[:80] or default
+
+
+# Files that are leftovers of an unfinished/intermediate step — never
+# handed to the user.
+_TEMP_SUFFIXES = {".part", ".ytdl", ".temp", ".tmp"}
+
+
+def collect_outputs(d: Path) -> List[Path]:
+    return sorted(
+        p for p in d.iterdir()
+        if p.is_file()
+        and p.suffix.lower() not in _TEMP_SUFFIXES
+        and not re.search(r"\.f\d+\.\w+$", p.name)      # unmerged yt-dlp stream
+    )
+
+
+def finalize_job(job_id: str, d: Path, zip_label: str = "download",
+                 force_zip: bool = False) -> None:
+    """
+    Mark the job done and point it at the single deliverable: the file
+    itself if there is exactly one, otherwise a ZIP of everything produced
+    (multiple URLs, playlists, subtitles next to a video, image batches).
+    """
+    files = collect_outputs(d)
+    if not files:
+        raise RuntimeError(
+            "The download finished but no file was produced. This link may "
+            "not contain downloadable media."
+        )
+
+    if len(files) == 1 and not force_zip:
+        target = files[0]
+    else:
+        update_job(job_id, status="processing", progress=97, message="Creating ZIP...")
+        # one video + its subtitle file(s): name the ZIP after the video
+        media_exts = VIDEO_EXTS | {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac"}
+        main = next((f for f in files if f.suffix.lower() in media_exts), files[0])
+        if all(f.name.startswith(main.stem) for f in files):
+            zip_label = main.stem
+        target = d / f"{safe_name(zip_label)}.zip"
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as zf:
+            for f in files:
+                zf.write(f, f.name)
+
+    detail = yt_dlp.utils.format_bytes(target.stat().st_size)
+    probe_src = next((f for f in files if f.suffix.lower() in VIDEO_EXTS), None) if len(files) else None
+    if probe_src and shutil.which("ffprobe"):
+        try:
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height", "-of", "csv=p=0:s=x", str(probe_src)],
+                capture_output=True, text=True, timeout=20)
+            if r.stdout.strip():
+                detail = f"{r.stdout.strip()} · {detail}"
+        except Exception:
+            pass
+    update_job(job_id, status="done", progress=100, message="Done",
+               filename=target.name, filepath=str(target), speed="", eta="",
+               filesize=detail)
 
 
 # ─────────────────────────────────────────────
@@ -374,24 +565,32 @@ def update_job(job_id: str, **kwargs):
 # ─────────────────────────────────────────────
 def make_progress_hook(job_id: str):
     def hook(d):
+        # Honour the Cancel button: raising here aborts yt-dlp mid-download.
+        if jobs.get(job_id, {}).get("status") == "cancelled":
+            raise yt_dlp.utils.DownloadCancelled()
+
         if d["status"] == "downloading":
-            total      = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
-            downloaded = d.get("downloaded_bytes", 0)
-            pct        = round((downloaded / total * 100), 1) if total else 0
+            total      = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            pct        = round(downloaded / total * 100, 1) if total else \
+                jobs.get(job_id, {}).get("progress", 0)
+            speed = d.get("speed")
+            eta   = d.get("eta")
             update_job(job_id,
                 status="downloading",
-                progress=pct,
-                speed=d.get("_speed_str", ""),
-                eta=d.get("_eta_str", ""),
-                filesize=d.get("_total_bytes_str", ""),
+                progress=min(pct, 94),
+                speed=f"{yt_dlp.utils.format_bytes(speed)}/s" if speed else "",
+                eta=yt_dlp.utils.formatSeconds(eta) if eta is not None else "",
+                filesize=yt_dlp.utils.format_bytes(total) if total else "",
                 filename=Path(d.get("filename", "")).name,
+                message="Downloading...",
             )
         elif d["status"] == "finished":
             update_job(job_id,
                 status="processing",
                 progress=95,
                 filename=Path(d.get("filename", "")).name,
-                filepath=str(d.get("filename", "")),
+                message="Processing...",
                 speed="",
                 eta="",
             )
@@ -401,86 +600,103 @@ def make_progress_hook(job_id: str):
 # ─────────────────────────────────────────────
 #  BUILD YDL OPTIONS
 # ─────────────────────────────────────────────
+AUDIO_FORMATS = {"mp3", "aac", "flac", "wav", "ogg", "m4a", "opus"}
+# our UI name -> yt-dlp FFmpegExtractAudio codec name
+_AUDIO_CODEC = {"ogg": "vorbis"}
+QUALITY_HEIGHT = {"4k": 2160, "1080p": 1080, "720p": 720, "480p": 480, "360p": 360}
+
+
 def build_ydl_opts(job_id: str, out_dir: Path, req) -> dict:
-    fmt     = getattr(req, "format",        "mp4")
-    quality = getattr(req, "quality",       "best")
-    tab     = getattr(req, "tab",           "video")
+    fmt     = (getattr(req, "format", "mp4") or "mp4").lower()
+    quality = getattr(req, "quality", "best")
+    tab     = getattr(req, "tab", "video")
+    height  = QUALITY_HEIGHT.get(quality, 0)        # 0 = no limit
 
-    # Dynamic format selection and sorting based on requested quality
-    quality_max_height = {
-        "4k":    2160,
-        "1080p": 1080,
-        "720p":  720,
-        "480p":  480,
-        "360p":  360,
-    }
-    max_height = quality_max_height.get(quality, 0)  # 0 = no height limit
-
-    format_sort_parts = [
-        "vcodec:av01",
-        "vcodec:vp9",
-        "vcodec:h264",
-    ]
-    if max_height > 0:
-        format_sort_parts.append(f"height:{max_height}")
-    else:
-        format_sort_parts.append("height")
-    format_sort_parts.extend(["fps", "abr", "br"])
-
-    opts = {
-        "outtmpl":     str(out_dir / "%(title)s.%(ext)s"),
-        "progress_hooks": [make_progress_hook(job_id)],
-        "quiet":       True,
-        "no_warnings": True,
-        "noplaylist":  True,
-        "retries":         5,
+    opts = base_ydl_opts()
+    opts.update({
+        "outtmpl":          str(out_dir / "%(title).150B.%(ext)s"),
+        "progress_hooks":   [make_progress_hook(job_id)],
+        "noplaylist":       True,
+        "windowsfilenames": True,          # no characters that break zip/Windows
+        "retries":          5,
         "fragment_retries": 5,
-        "socket_timeout":  30,
-        # BUG FIX: format_sort_parts was built above but never actually
-        # applied to the ydl options, so codec/quality preference sorting
-        # was silently a no-op. yt-dlp accepts format_sort as a list of
-        # sort-field strings.
-        "format_sort": format_sort_parts,
-    }
+        "concurrent_fragment_downloads": 4,
+    })
 
-    audio_formats = {"mp3", "aac", "flac", "wav", "ogg", "m4a", "opus"}
+    if tab == "audio" or fmt in AUDIO_FORMATS:
+        codec = _AUDIO_CODEC.get(fmt, fmt if fmt in AUDIO_FORMATS else "mp3")
+        opts["format"] = "ba/b"
+        opts["postprocessors"] = [
+            {"key": "FFmpegExtractAudio",
+             "preferredcodec": codec,
+             "preferredquality": str(getattr(req, "audio_quality", "192"))},
+            {"key": "FFmpegMetadata"},
+        ]
+        return opts
 
-    if tab == "audio" or fmt in audio_formats:
-        audio_quality = getattr(req, "audio_quality", "192")
-        codec = fmt if fmt in audio_formats else "mp3"
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": codec,
-            "preferredquality": audio_quality,
-        }]
+    # ── Video ──
+    # Pick by SORTING instead of filtering so a format is ALWAYS found:
+    #   res[:H]  -> best resolution, capped at the requested height
+    #   codec    -> at equal resolution prefer the codec the container
+    #               plays everywhere (h264/aac for mp4, vp9/opus for webm)
+    sort = [f"res:{height}" if height else "res"]
+    if fmt == "webm":
+        sort += ["vcodec:vp9", "acodec:opus"]
     else:
-        # Use a flexible format string allowing yt-dlp to choose the best available.
-        # If a specific quality (max_height) is requested, filter video by that height.
-        video_format = f"bestvideo[height<=?{max_height}]+bestaudio" if max_height > 0 else "bestvideo+bestaudio"
-        opts["format"]              = f"{video_format}/best"
-        opts["merge_output_format"] = fmt
-        opts["postprocessors"]      = []
+        sort += ["vcodec:h264", "acodec:aac"]
+    opts["format"]      = "bv*+ba/b"
+    opts["format_sort"] = sort
+    # yt-dlp can only merge straight into these; others are converted after.
+    opts["merge_output_format"] = fmt if fmt in ("mp4", "mkv", "webm") else "mkv"
+    opts["postprocessors"] = []
 
-        sub_lang = getattr(req, "subtitle_lang", "none")
-        if sub_lang != "none":
-            opts["writesubtitles"]  = True
-            opts["subtitleslangs"]  = [sub_lang]
-            if getattr(req, "embed_subs", False):
-                opts["postprocessors"].append({
-                    "key": "FFmpegEmbedSubtitle",
-                    "already_have_subtitle": False,
-                })
-
-    if COOKIES_PATH.exists():
-        opts["cookiefile"] = str(COOKIES_PATH)
-
-    # NOTE: YouTube player_client is no longer hardcoded here. It's applied
-    # per-attempt by extract_info_robust()/download_worker() instead, which
-    # tries a fallback chain of clients rather than a single fixed pair.
-    # This is the fix for "Requested format is not available" on Shorts.
+    sub_lang = getattr(req, "subtitle_lang", "none")
+    if sub_lang and sub_lang != "none":
+        opts["writesubtitles"]     = True
+        opts["writeautomaticsub"]  = True      # fall back to auto-captions
+        opts["subtitleslangs"]     = [sub_lang]
+        opts["subtitlesformat"]    = "srt/best"
+        if getattr(req, "embed_subs", False) and fmt in ("mp4", "mkv", "webm"):
+            opts["postprocessors"].append({"key": "FFmpegEmbedSubtitle",
+                                           "already_have_subtitle": False})
+            opts["postprocessors"].append({"key": "FFmpegMetadata"})
 
     return opts
+
+
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4v", ".ogv",
+              ".3gp", ".ts", ".wmv", ".mpg", ".mpeg"}
+
+
+def ensure_container(job_id: str, path: Path, fmt: str) -> Path:
+    """Make sure a downloaded video really is in the container the user
+    picked. Stream-copy first (instant); re-encode only if copy isn't
+    possible. If nothing works we keep the original file rather than fail."""
+    want = "." + fmt
+    if path.suffix.lower() == want or path.suffix.lower() not in VIDEO_EXTS:
+        return path
+
+    target = path.with_suffix(want)
+    update_job(job_id, status="processing", progress=96,
+               message=f"Converting to {fmt.upper()}...")
+
+    attempts = [
+        ["ffmpeg", "-y", "-i", str(path), "-map", "0:v?", "-map", "0:a?",
+         "-c", "copy", str(target)],
+    ]
+    if fmt in ("mp4", "mov", "avi", "flv"):
+        attempts.append(
+            ["ffmpeg", "-y", "-i", str(path), "-map", "0:v?", "-map", "0:a?",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-c:a", "aac", "-b:a", "192k", str(target)])
+    for cmd in attempts:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0 and target.exists() and target.stat().st_size > 0:
+            path.unlink(missing_ok=True)
+            return target
+        target.unlink(missing_ok=True)
+        logger.warning(f"ffmpeg convert to {fmt} failed for job {job_id}: {r.stderr[-200:]}")
+    return path
 
 
 # ─────────────────────────────────────────────
@@ -488,88 +704,67 @@ def build_ydl_opts(job_id: str, out_dir: Path, req) -> dict:
 # ─────────────────────────────────────────────
 def download_worker(job_id: str, urls: List[str], out_dir: Path,
                     ydl_opts: dict, enhance: bool = False,
-                    keep_original: bool = True):
+                    keep_original: bool = True, container: str = "",
+                    zip_label: str = "download"):
     try:
-        downloaded_files = []
-
-        for url in urls:
+        for i, url in enumerate(urls, 1):
             if jobs.get(job_id, {}).get("status") == "cancelled":
                 return
+            if len(urls) > 1:
+                update_job(job_id, message=f"Downloading {i}/{len(urls)}...")
+            extract_info_robust(url, ydl_opts, download=True)
 
-            # Uses the robust multi-client fallback chain instead of a
-            # single fixed yt-dlp instance, so a video that fails under
-            # one YouTube player client automatically retries under
-            # another before actually failing the job.
-            info = extract_info_robust(url, ydl_opts, download=True)
-            if info:
-                # prepare_filename needs a YoutubeDL instance; opts are
-                # the same regardless of which client ultimately succeeded.
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    filename = ydl.prepare_filename(info)
-                downloaded_files.append(filename)
+        if jobs.get(job_id, {}).get("status") == "cancelled":
+            return
 
-        # ── Optional FFmpeg enhancement ──
-        if enhance and downloaded_files:
-            for filepath in downloaded_files:
-                fp = Path(filepath)
-                # yt-dlp sometimes changes the extension after muxing
-                for ext in [fp.suffix, ".mp4", ".mkv", ".webm"]:
-                    candidate = fp.with_suffix(ext)
-                    if candidate.exists():
-                        fp = candidate
-                        break
+        # ── make sure the container matches what the user asked for ──
+        if container:
+            for f in collect_outputs(out_dir):
+                ensure_container(job_id, f, container)
 
-                if not fp.exists():
+        # ── optional FFmpeg enhancement ──
+        if enhance:
+            for fp in collect_outputs(out_dir):
+                if fp.suffix.lower() not in VIDEO_EXTS or fp.stem.endswith("_enhanced"):
                     continue
-
                 update_job(job_id, status="enhancing", progress=96,
                            message="Enhancing video quality...")
-
-                enhanced_path = fp.parent / (fp.stem + "_enhanced" + fp.suffix)
+                enhanced = fp.parent / (fp.stem + "_enhanced" + fp.suffix)
                 cmd = [
                     "ffmpeg", "-y", "-i", str(fp),
                     "-vf", "unsharp=5:5:1.0:5:5:0.0,scale=iw:ih:flags=lanczos",
-                    "-c:v", "libx264", "-crf", "18", "-preset", "slow",
-                    "-c:a", "copy",
-                    str(enhanced_path),
+                    "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+                    "-c:a", "copy", str(enhanced),
                 ]
-                subprocess.run(cmd, capture_output=True)
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode == 0 and enhanced.exists():
+                    if not keep_original:
+                        fp.unlink(missing_ok=True)
+                else:
+                    enhanced.unlink(missing_ok=True)
+                    logger.warning(f"enhance failed for job {job_id}: {r.stderr[-200:]}")
 
-                if not keep_original and enhanced_path.exists():
-                    fp.unlink(missing_ok=True)
+        finalize_job(job_id, out_dir, zip_label)
 
-                filepath = str(enhanced_path) if enhanced_path.exists() else str(fp)
-                update_job(job_id, filepath=filepath,
-                           filename=Path(filepath).name)
-
-        last_file = downloaded_files[-1] if downloaded_files else ""
-        update_job(job_id,
-            status="done",
-            progress=100,
-            filepath=str(last_file),
-            filename=Path(last_file).name if last_file else "Done",
-        )
-
+    except yt_dlp.utils.DownloadCancelled:
+        update_job(job_id, status="cancelled", message="Cancelled")
     except yt_dlp.utils.DownloadError as e:
         raw = str(e)
-        # First URL in the batch is used to give LinkedIn-specific wording
-        # when relevant; falls back to a generic message otherwise.
-        friendly = friendly_extractor_error(urls[0] if urls else "", raw)
-        logger.warning(f"Download failed for job {job_id}: {raw}")
-        update_job(job_id, status="error", error=friendly)
+        logger.warning(f"Download failed for job {job_id}: {clean_text(raw)}")
+        update_job(job_id, status="error",
+                   error=friendly_extractor_error(urls[0] if urls else "", raw))
     except Exception as e:
         logger.exception(f"Unexpected error in download_worker for job {job_id}")
-        update_job(job_id, status="error", error=str(e)[:300])
+        update_job(job_id, status="error", error=clean_text(str(e))[:300])
 
 
 # ─────────────────────────────────────────────
-#  ENHANCE WORKER
+#  ENHANCE WORKER (uploaded file)
 # ─────────────────────────────────────────────
 def _enhance_worker(job_id: str, input_path: str, out_path: str,
                     level: str, resolution: str, output_format: str,
                     keep_original: bool):
     try:
-        # ── Get video duration ──
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "format=duration",
@@ -584,7 +779,6 @@ def _enhance_worker(job_id: str, input_path: str, out_path: str,
         update_job(job_id, status="enhancing", progress=2,
                    message="Building filter chain...")
 
-        # ── Filter chain ──
         sharpen_map = {
             "light":  "unsharp=3:3:0.5:3:3:0.0",
             "medium": "unsharp=5:5:1.0:5:5:0.0",
@@ -609,21 +803,13 @@ def _enhance_worker(job_id: str, input_path: str, out_path: str,
         if resolution in scale_map:
             filters.append(scale_map[resolution])
 
-        vf = ",".join(filters)
-
         cmd = [
-            "ffmpeg", "-y",
-            "-i", input_path,
-            "-vf", vf,
-            "-c:v", "libx264",
-            "-crf", "17",
-            "-preset", "slow",
-            "-tune", "film",
-            "-c:a", "aac",
-            "-b:a", "192k",
+            "ffmpeg", "-y", "-i", input_path,
+            "-vf", ",".join(filters),
+            "-c:v", "libx264", "-crf", "17", "-preset", "slow", "-tune", "film",
+            "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart",
-            "-progress", "pipe:1",
-            "-nostats",
+            "-progress", "pipe:1", "-nostats",
             out_path,
         ]
 
@@ -631,48 +817,36 @@ def _enhance_worker(job_id: str, input_path: str, out_path: str,
                    message="FFmpeg processing started...")
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1)
+                                stderr=subprocess.DEVNULL, text=True, bufsize=1)
 
         for line in proc.stdout:
             line = line.strip()
             if line.startswith("out_time_ms="):
                 try:
-                    ms  = int(line.split("=")[1])
-                    cur = ms / 1_000_000.0
+                    cur = int(line.split("=")[1]) / 1_000_000.0
                     if total_duration > 0:
                         pct = min(95, round(cur / total_duration * 95, 1))
-                        update_job(job_id,
-                            status="enhancing",
-                            progress=pct,
-                            message=f"Enhancing... {pct:.0f}%",
-                            speed=f"{cur:.1f}s processed",
-                            eta=f"~{max(0, int(total_duration - cur))}s left",
-                        )
+                        update_job(job_id, status="enhancing", progress=pct,
+                                   message=f"Enhancing... {pct:.0f}%",
+                                   speed=f"{cur:.1f}s processed",
+                                   eta=f"~{max(0, int(total_duration - cur))}s left")
                 except (ValueError, IndexError):
                     pass
 
         proc.wait()
 
         if proc.returncode != 0:
-            stderr_out = proc.stderr.read() if proc.stderr else ""
-            logger.warning(f"FFmpeg enhance failed for job {job_id}: {stderr_out[-300:]}")
-            update_job(job_id, status="error",
-                       error=stderr_out[-300:] or "FFmpeg error")
+            update_job(job_id, status="error", error="FFmpeg could not process this video.")
             return
 
         if not keep_original:
             Path(input_path).unlink(missing_ok=True)
 
         out_file = Path(out_path)
-        update_job(job_id,
-            status="done",
-            progress=100,
-            message="Enhancement complete!",
-            filename=out_file.name,
-            filepath=str(out_file),
-            speed="",
-            eta="",
-        )
+        update_job(job_id, status="done", progress=100,
+                   message="Enhancement complete!",
+                   filename=out_file.name, filepath=str(out_file),
+                   speed="", eta="")
 
     except Exception as e:
         logger.exception(f"Unexpected error in _enhance_worker for job {job_id}")
@@ -684,89 +858,76 @@ def _enhance_worker(job_id: str, input_path: str, out_path: str,
 # ═════════════════════════════════════════════
 
 # ── Health / Info ─────────────────────────────
+def ytdlp_age_days() -> Optional[int]:
+    """Days since this yt-dlp release (versions look like 2026.11.23).
+    Sites change constantly, so an old yt-dlp is the #1 reason downloads break."""
+    try:
+        y, m, d = (int(x) for x in yt_dlp.version.__version__.split(".")[:3])
+        return (datetime.now(timezone.utc).date() - datetime(y, m, d).date()).days
+    except Exception:
+        return None
+
+
 @app.get("/api/info")
 def get_info():
-    try:
-        result = subprocess.run(["yt-dlp", "--version"],
-                                capture_output=True, text=True, timeout=10)
-        ytdlp_ver = result.stdout.strip()
-    except Exception:
-        ytdlp_ver = "unknown"
-
     return {
-        "version":       "2.2.0",
-        "ytdlp_version": ytdlp_ver,
-        "platform":      platform.system(),
-        "base_dir":      str(BASE_DIR),
+        "ytdlp_age_days":    ytdlp_age_days(),
+        "version":           APP_VERSION,
+        "ytdlp_version":     yt_dlp.version.__version__,
+        "platform":          platform.system(),
+        "base_dir":          str(BASE_DIR),
         "supported_sources": SUPPORTED_SOURCES,
-        "status":        "ok",
+        "ffmpeg":            bool(shutil.which("ffmpeg")),
+        "js_runtime":        list(JS_RUNTIMES) or None,
+        "cookies":           COOKIES_PATH.exists(),
+        "status":            "ok",
     }
-
 
 
 # ── Video metadata (preview before download) ──
 @app.post("/api/video-info")
 def video_info(req: VideoInfoRequest):
-    """
-    Fetch metadata only (title, thumbnail, duration, uploader, id, extractor)
-    for a preview card — this never downloads the actual video/audio file.
-    Works for any source yt-dlp supports (YouTube, TikTok, Instagram,
-    Twitter/X, Facebook, Vimeo, LinkedIn public post videos, etc.) since
-    yt-dlp auto-detects the right extractor from the URL.
-
-    `id` + `extractor` are returned so the frontend can decide whether it
-    can build a real inline iframe player (currently: YouTube, Vimeo only —
-    those are the only two sources with a stable public embed URL pattern
-    that needs nothing but the video ID). Everything else falls back to a
-    thumbnail-only preview on the frontend.
-    """
-    url = req.url.strip()
+    """Metadata only (title, thumbnail, duration…) — never downloads media."""
+    url = normalize_url(req.url)
     if not url:
         raise HTTPException(400, "URL is required")
 
-    ydl_opts = {
-        "quiet":         True,
-        "no_warnings":   True,
-        "skip_download": True,   # belt-and-braces alongside download=False
-        "extract_flat":  False,  # we need real metadata, not a flat listing
-        "socket_timeout": 15,
+    opts = base_ydl_opts()
+    opts.update({
+        "skip_download": True,
+        "extract_flat":  "in_playlist",
+        "socket_timeout": 20,
         "noplaylist":    True,
-    }
-
-    # Use saved YouTube cookies if available — helps bypass bot-detection
-    # errors on YouTube for metadata fetches too.
-    if COOKIES_PATH.exists():
-        ydl_opts["cookiefile"] = str(COOKIES_PATH)
+    })
 
     try:
-        # Uses the robust multi-client fallback chain (see
-        # extract_info_robust) instead of a single fixed client pair, which
-        # is the fix for "Requested format is not available" on YouTube
-        # Shorts previews.
-        info = extract_info_robust(url, ydl_opts, download=False)
-
+        info = extract_info_robust(url, opts, download=False)
         if not info:
             raise HTTPException(400, "Could not extract any information from this URL.")
 
+        # a playlist URL returns a playlist dict — describe it instead
+        thumb = info.get("thumbnail") or ""
+        if not thumb and info.get("thumbnails"):
+            thumb = info["thumbnails"][-1].get("url", "")
         return {
             "id":         info.get("id", ""),
             "title":      info.get("title", ""),
-            "thumbnail":  info.get("thumbnail", ""),
+            "thumbnail":  thumb,
             "duration":   info.get("duration", 0),
-            "uploader":   info.get("uploader", ""),
+            "uploader":   info.get("uploader") or info.get("channel") or "",
             "view_count": info.get("view_count", 0),
             "extractor":  info.get("extractor_key") or info.get("extractor", "unknown"),
         }
 
     except yt_dlp.utils.DownloadError as e:
-        detail = friendly_extractor_error(url, str(e))
-        logger.warning(f"video_info failed for {url}: {e}")
-        raise HTTPException(400, detail)
+        logger.warning(f"video_info failed for {url}: {clean_text(str(e))}")
+        raise HTTPException(400, friendly_extractor_error(url, str(e)))
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"Unexpected error in video_info for {url}")
         raise HTTPException(400, f"Could not fetch video info: {str(e)[:300]}")
+
 
 # ── Start download ────────────────────────────
 @app.post("/api/download")
@@ -775,78 +936,59 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
         raise HTTPException(400, "At least one URL is required")
 
     job_id  = create_job(req.tab)
-    audio_fmts = {"mp3", "aac", "flac", "wav", "ogg", "m4a", "opus"}
-    out_dir = MUSIC_DIR if (req.tab == "audio" or req.format in audio_fmts) else VIDEOS_DIR
-
+    out_dir = job_dir(job_id)
     update_job(job_id, message="Preparing download...", folder=str(out_dir))
+
+    fmt   = req.format.lower()
+    audio = req.tab == "audio" or fmt in AUDIO_FORMATS
     ydl_opts = build_ydl_opts(job_id, out_dir, req)
 
     background_tasks.add_task(
-        download_worker, job_id, req.urls, out_dir,
-        ydl_opts, req.enhance, req.keep_original,
+        download_worker, job_id, req.urls, out_dir, ydl_opts,
+        req.enhance and not audio, req.keep_original,
+        "" if audio else fmt, "videos" if not audio else "audio",
     )
     return {"job_id": job_id, "folder": str(out_dir)}
 
+
 # ── Serve completed file to browser ──────────
-@app.get("/api/download-file/{job_id}")
-def download_file(job_id: str):
+def _resolve_job_file(job_id: str) -> Path:
     job = jobs.get(job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "Job not found (it may have expired — downloads are kept for 2 hours)")
     if job.get("status") != "done":
         raise HTTPException(400, "Download not finished yet")
-
-    filepath = job.get("filepath", "")
-    if not filepath:
+    if not job.get("filepath"):
         raise HTTPException(404, "No file path recorded")
 
-    file_path = Path(filepath)
-
-    # yt-dlp sometimes changes extension during post-processing
-    if not file_path.exists():
-        for ext in [".mp4", ".mkv", ".webm", ".mp3", ".m4a"]:
-            candidate = file_path.with_suffix(ext)
-            if candidate.exists():
-                file_path = candidate
-                break
-
-    if not file_path.exists():
-        raise HTTPException(404, "File not found on disk")
-    if not file_path.is_file():
+    path = Path(job["filepath"]).resolve()
+    # never serve anything outside our storage directory
+    if BASE_DIR.resolve() not in path.parents:
+        raise HTTPException(403, "Forbidden")
+    if not path.exists():
+        raise HTTPException(404, "File not found on disk (the server may have restarted)")
+    if not path.is_file():
         raise HTTPException(400, "Path is a directory, not a file")
-
-    return FileResponse(
-        path=str(file_path),
-        filename=file_path.name,
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{file_path.name}"'},
-    )
+    return path
 
 
-# ── Stream video inline ───────────────────────
+@app.get("/api/download-file/{job_id}")
+def download_file(job_id: str):
+    file_path = _resolve_job_file(job_id)
+    # NOTE: FileResponse(filename=...) already emits a correct RFC-5987
+    # `filename*=utf-8''...` header. The old code overrode it with a raw
+    # header, which crashed (HTTP 500) for any non-latin title such as
+    # Urdu / Arabic / emoji.
+    return FileResponse(path=str(file_path), filename=file_path.name,
+                        media_type="application/octet-stream")
+
+
 @app.get("/api/stream/{job_id}")
 def stream_video(job_id: str):
-    job = jobs.get(job_id)
-    if not job:
-        raise HTTPException(404, "Job not found")
-    if job.get("status") != "done":
-        raise HTTPException(400, "Not ready yet")
-
-    filepath  = job.get("filepath", "")
-    file_path = Path(filepath)
-
-    if not file_path.exists():
-        raise HTTPException(404, "File not found on disk")
-
+    file_path = _resolve_job_file(job_id)
     mime, _ = mimetypes.guess_type(str(file_path))
-    mime    = mime or "video/mp4"
-
-    return FileResponse(
-        path=str(file_path),
-        filename=file_path.name,
-        media_type=mime,
-        headers={"Content-Disposition": f'inline; filename="{file_path.name}"'},
-    )
+    return FileResponse(path=str(file_path), media_type=mime or "video/mp4",
+                        content_disposition_type="inline", filename=file_path.name)
 
 
 # ── Convert (upload or URL) ───────────────────
@@ -859,249 +1001,337 @@ async def convert_video(
     quality:       str  = Form("192"),
     rename:        str  = Form(""),
 ):
-    job_id = create_job("convert")
+    output_format = (output_format or "mp3").lower().lstrip(".")
+    if output_format not in AUDIO_FORMATS:
+        raise HTTPException(400, f"Unsupported output format '{output_format}'")
+
+    job_id  = create_job("convert")
+    out_dir = job_dir(job_id)
+    url     = normalize_url(url)
 
     input_path: Optional[Path] = None
     if file and file.filename:
-        input_path = UPLOADS_DIR / f"{job_id}_{file.filename}"
+        input_path = UPLOADS_DIR / f"{job_id}_{Path(file.filename).name}"
         with open(input_path, "wb") as f:
-            f.write(await file.read())
+            shutil.copyfileobj(file.file, f, 1024 * 1024)   # streamed, not held in RAM
 
     def convert_worker():
         try:
             if input_path and input_path.exists():
-                stem     = rename.strip() or input_path.stem
-                out_file = CONVERTED_DIR / f"{stem}.{output_format}"
+                stem     = safe_name(rename.strip() or input_path.stem.split("_", 1)[-1], "audio")
+                out_file = out_dir / f"{stem}.{output_format}"
 
-                # Avoid overwriting
-                counter = 1
-                while out_file.exists():
-                    out_file = CONVERTED_DIR / f"{stem}_{counter}.{output_format}"
-                    counter += 1
+                update_job(job_id, status="processing", progress=30, message="Converting...")
+                cmd = ["ffmpeg", "-y", "-i", str(input_path), "-vn"]
+                if output_format in ("mp3", "aac", "m4a", "ogg", "opus"):
+                    cmd += ["-b:a", f"{quality}k"]
+                cmd.append(str(out_file))
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                input_path.unlink(missing_ok=True)
 
-                update_job(job_id, status="processing", progress=30,
-                           message="Converting...")
-                cmd = [
-                    "ffmpeg", "-y", "-i", str(input_path),
-                    "-b:a", f"{quality}k",
-                    str(out_file),
-                ]
-                result = subprocess.run(cmd, capture_output=True, text=True)
-
-                if result.returncode != 0:
-                    logger.warning(f"ffmpeg convert failed for job {job_id}: {result.stderr[-300:]}")
+                if r.returncode != 0:
+                    logger.warning(f"ffmpeg convert failed for job {job_id}: {r.stderr[-300:]}")
                     update_job(job_id, status="error",
-                               error=result.stderr[-300:])
+                               error="Could not convert this file. Is it a valid video/audio file?")
                     return
+                finalize_job(job_id, out_dir)
 
-                update_job(job_id, status="done", progress=100,
-                           filename=out_file.name, filepath=str(out_file))
-
-            elif url.strip():
-                # Real validated model instead of a hand-rolled duck-typed
-                # stand-in — build_ydl_opts() reads attributes off `req` via
-                # getattr(), so it works with any object shape, but a real
-                # DownloadRequest gets Pydantic validation for free instead
-                # of silently trusting whatever shape a throwaway class has.
-                audio_req = DownloadRequest(
-                    urls=[url],
-                    format=output_format,
-                    quality="best",
-                    tab="audio",
-                    audio_quality=quality,
-                    subtitle_lang="none",
-                )
-                ydl_opts = build_ydl_opts(job_id, CONVERTED_DIR, audio_req)
-                extract_info_robust(url, ydl_opts, download=True)
-                update_job(job_id, status="done", progress=100,
-                           message="Conversion complete")
+            elif url:
+                audio_req = DownloadRequest(urls=[url], format=output_format, quality="best",
+                                            tab="audio", audio_quality=quality)
+                opts = build_ydl_opts(job_id, out_dir, audio_req)
+                extract_info_robust(url, opts, download=True)
+                if rename.strip():
+                    for f in collect_outputs(out_dir)[:1]:
+                        f.rename(f.with_name(f"{safe_name(rename.strip())}{f.suffix}"))
+                finalize_job(job_id, out_dir, "audio")
 
             else:
-                update_job(job_id, status="error",
-                           error="No file or URL provided")
+                update_job(job_id, status="error", error="No file or URL provided")
 
+        except yt_dlp.utils.DownloadCancelled:
+            update_job(job_id, status="cancelled", message="Cancelled")
         except yt_dlp.utils.DownloadError as e:
-            friendly = friendly_extractor_error(url, str(e))
-            logger.warning(f"Convert download failed for job {job_id}: {e}")
-            update_job(job_id, status="error", error=friendly)
+            logger.warning(f"Convert download failed for job {job_id}: {clean_text(str(e))}")
+            update_job(job_id, status="error", error=friendly_extractor_error(url, str(e)))
         except Exception as e:
             logger.exception(f"Unexpected error in convert_worker for job {job_id}")
-            update_job(job_id, status="error", error=str(e)[:300])
+            update_job(job_id, status="error", error=clean_text(str(e))[:300])
 
     background_tasks.add_task(convert_worker)
     return {"job_id": job_id}
 
 
-
 # ── Playlist info ─────────────────────────────
 @app.post("/api/playlist-info")
 def playlist_info(req: PlaylistInfoRequest):
-    if not req.url.strip():
+    url = normalize_url(req.url)
+    if not url:
         raise HTTPException(400, "URL is required")
     try:
-        opts = {
-            "quiet":        True,
-            "extract_flat": True,
-            "socket_timeout": 20,
-        }
+        opts = base_ydl_opts()
+        opts.update({"extract_flat": "in_playlist", "socket_timeout": 30,
+                     "skip_download": True})
 
-        # Use saved YouTube cookies if available — needed for age-restricted
-        # or bot-detection-protected playlists.
-        if COOKIES_PATH.exists():
-            opts["cookiefile"] = str(COOKIES_PATH)
-
-        info    = extract_info_robust(req.url, opts, download=False)
-        entries = (info or {}).get("entries", []) or []
-        videos  = [
-            {
-                "title":     e.get("title", "Untitled"),
-                "url":       e.get("url") or e.get("webpage_url", ""),
+        info    = extract_info_robust(url, opts, download=False) or {}
+        entries = info.get("entries") or []
+        videos  = []
+        for e in entries:
+            if not e:
+                continue
+            vurl = e.get("webpage_url") or e.get("url") or ""
+            if vurl and not vurl.startswith("http"):
+                # flat YouTube entries sometimes carry only the video id
+                if (e.get("ie_key") or "").lower() == "youtube" or "youtube" in url:
+                    vurl = f"https://www.youtube.com/watch?v={e.get('id') or vurl}"
+                else:
+                    continue
+            thumb = e.get("thumbnail") or ((e.get("thumbnails") or [{}])[-1].get("url", ""))
+            videos.append({
+                "title":     e.get("title") or "Untitled",
+                "url":       vurl,
                 "duration":  e.get("duration"),
-                "thumbnail": e.get("thumbnail", ""),
-            }
-            for e in entries if e
-        ]
+                "thumbnail": thumb,
+            })
+
+        if not videos and info.get("webpage_url"):
+            # a single video was pasted — treat it as a one-item list
+            videos.append({"title": info.get("title", "Untitled"),
+                           "url": info["webpage_url"],
+                           "duration": info.get("duration"),
+                           "thumbnail": info.get("thumbnail", "")})
+
         return {
-            "title":    (info or {}).get("title", "Playlist"),
-            "uploader": (info or {}).get("uploader", ""),
+            "title":    info.get("title", "Playlist"),
+            "uploader": info.get("uploader") or info.get("channel") or "",
             "count":    len(videos),
             "videos":   videos,
         }
     except yt_dlp.utils.DownloadError as e:
-        raise HTTPException(400, friendly_extractor_error(req.url, str(e)))
+        raise HTTPException(400, friendly_extractor_error(url, str(e)))
     except Exception as e:
-        logger.exception(f"Unexpected error in playlist_info for {req.url}")
-        raise HTTPException(400, str(e))
+        logger.exception(f"Unexpected error in playlist_info for {url}")
+        raise HTTPException(400, str(e)[:300])
 
 
 # ── Playlist download ─────────────────────────
 @app.post("/api/playlist-download")
 def playlist_download(req: PlaylistDownloadRequest,
                        background_tasks: BackgroundTasks):
-    job_id = create_job("playlist")
+    if not req.urls:
+        raise HTTPException(400, "No videos selected")
 
-    # Real validated model instead of the previous hand-rolled `_Req` class —
-    # same reasoning as convert_worker above.
+    job_id  = create_job("playlist")
+    out_dir = job_dir(job_id)
+    update_job(job_id, message="Preparing playlist download...")
+
     video_req = DownloadRequest(
-        urls=req.urls,
-        format=req.format,
-        quality=req.quality,
-        tab="video",
-        subtitle_lang=req.subtitle_lang,
-        embed_subs=False,
-        audio_quality="192",
+        urls=req.urls, format=req.format, quality=req.quality, tab="video",
+        subtitle_lang=req.subtitle_lang, embed_subs=False, audio_quality="192",
     )
-    ydl_opts = build_ydl_opts(job_id, VIDEOS_DIR, video_req)
-    ydl_opts["noplaylist"] = False
+    ydl_opts = build_ydl_opts(job_id, out_dir, video_req)
+    audio = req.format.lower() in AUDIO_FORMATS
 
     background_tasks.add_task(
-        download_worker, job_id, req.urls, VIDEOS_DIR, ydl_opts,
+        download_worker, job_id, req.urls, out_dir, ydl_opts,
+        False, True, "" if audio else req.format.lower(),
+        req.playlist_name or "playlist",
     )
     return {"job_id": job_id}
 
 
 # ── Extract image URLs from a webpage ────────
+class _ImageParser(HTMLParser):
+    def __init__(self, base_url: str):
+        super().__init__(convert_charrefs=True)
+        self.base   = base_url
+        self.images: List[dict] = []
+        self._seen  = set()
+
+    def _add(self, src: str, alt: str = "", width: str = "", height: str = ""):
+        src = (src or "").strip()
+        if not src or src.startswith("data:"):
+            return
+        full = urljoin(self.base, src)            # relative / protocol-relative -> absolute
+        if not full.startswith("http") or full in self._seen:
+            return
+        self._seen.add(full)
+        self.images.append({"url": full, "alt": alt, "width": width, "height": height})
+
+    @staticmethod
+    def _best_from_srcset(srcset: str) -> str:
+        best, best_w = "", -1.0
+        for cand in re.split(r"\s*,\s+", (srcset or "").strip()):
+            parts = cand.split()
+            if not parts:
+                continue
+            w = 1.0
+            if len(parts) > 1:
+                m = re.match(r"([\d.]+)[wx]", parts[1])
+                if m:
+                    w = float(m.group(1))
+            if w > best_w:
+                best, best_w = parts[0], w
+        return best
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "base" and a.get("href"):
+            self.base = urljoin(self.base, a["href"])
+        elif tag == "img":
+            srcset = a.get("srcset") or a.get("data-srcset")
+            src = (self._best_from_srcset(srcset) if srcset else "") or \
+                a.get("src") or a.get("data-src") or a.get("data-lazy-src") or a.get("data-original")
+            self._add(src, a.get("alt", ""), a.get("width", ""), a.get("height", ""))
+        elif tag == "source" and (a.get("srcset") or a.get("data-srcset")):
+            # <picture><source srcset=...> only — <video>/<audio> sources have `src`
+            self._add(self._best_from_srcset(a.get("srcset") or a.get("data-srcset")))
+        elif tag == "meta":
+            key = (a.get("property") or a.get("name") or "").lower()
+            if key in ("og:image", "og:image:url", "og:image:secure_url",
+                       "twitter:image", "twitter:image:src"):
+                self._add(a.get("content", ""), "Page preview image")
+        elif tag == "link" and a.get("rel", "").lower() == "image_src":
+            self._add(a.get("href", ""), "Page image")
+
+
 @app.post("/api/extract-images")
 def extract_images(req: ExtractImagesRequest):
-    if not req.url.strip():
+    url = normalize_url(req.url)
+    if not url:
         raise HTTPException(400, "URL is required")
+    assert_public_http_url(url)
+
+    images: List[dict] = []
     try:
-        from html.parser import HTMLParser
-
-        class _ImageParser(HTMLParser):
-            def __init__(self):
-                super().__init__()
-                self.images = []
-
-            def handle_starttag(self, tag, attrs):
-                if tag == "img":
-                    attr_dict = dict(attrs)
-                    src = (attr_dict.get("src") or
-                           attr_dict.get("data-src") or
-                           attr_dict.get("data-lazy-src") or "")
-                    if src.startswith("http"):
-                        self.images.append({
-                            "url":    src,
-                            "alt":    attr_dict.get("alt", ""),
-                            "width":  attr_dict.get("width", ""),
-                            "height": attr_dict.get("height", ""),
-                        })
-
-        req2 = urllib.request.Request(
-            req.url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req2, timeout=15) as r:
-            html = r.read().decode("utf-8", errors="ignore")
-
-        parser = _ImageParser()
-        parser.feed(html)
-        imgs = parser.images[:100]
-        return {"images": imgs, "count": len(imgs)}
-
+        request = urllib.request.Request(url, headers={
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,image/*,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        with urllib.request.urlopen(request, timeout=20) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            final_url = r.geturl()
+            if ctype.startswith("image/"):
+                # the link itself is a picture
+                images = [{"url": final_url, "alt": "", "width": "", "height": ""}]
+            else:
+                charset = r.headers.get_content_charset() or "utf-8"
+                page = r.read(6 * 1024 * 1024).decode(charset, errors="ignore")
+                parser = _ImageParser(final_url)
+                parser.feed(page)
+                images = parser.images
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception(f"Unexpected error in extract_images for {req.url}")
-        raise HTTPException(400, str(e))
+        logger.warning(f"extract_images page fetch failed for {url}: {e}")
+
+    # Nothing in the HTML (e.g. Instagram/Twitter posts render with JS)?
+    # Ask yt-dlp — it knows how to get the media of those sites.
+    if not images:
+        try:
+            opts = base_ydl_opts()
+            opts.update({"skip_download": True, "extract_flat": False, "socket_timeout": 20})
+            info = extract_info_robust(url, opts, download=False) or {}
+            for item in ([info] + list(info.get("entries") or [])):
+                if not item:
+                    continue
+                cands = [item.get("thumbnail")] + [t.get("url") for t in (item.get("thumbnails") or [])[-1:]]
+                if item.get("ext") in ("jpg", "jpeg", "png", "webp") and item.get("url"):
+                    cands.insert(0, item["url"])
+                for c in cands:
+                    if c and c.startswith("http") and not any(i["url"] == c for i in images):
+                        images.append({"url": c, "alt": item.get("title", ""), "width": "", "height": ""})
+        except Exception as e:
+            logger.info(f"extract_images yt-dlp fallback found nothing for {url}: {clean_text(str(e))[:120]}")
+
+    if not images:
+        raise HTTPException(
+            400, "No images found on this page. Some sites load pictures with "
+                 "JavaScript — try pasting the direct image link instead.")
+
+    images = images[:200]
+    return {"images": images, "count": len(images), "page": url}
 
 
 # ── Download images ───────────────────────────
+_IMG_EXT_BY_CT = {
+    "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp",
+    "image/gif": "gif", "image/avif": "avif", "image/svg+xml": "svg", "image/bmp": "bmp",
+    "image/tiff": "tiff", "image/heic": "heic",
+}
+_IMG_EXT_FROM_URL = {"jpg", "jpeg", "png", "webp", "gif", "avif", "svg", "bmp", "tiff", "heic"}
+MAX_IMAGE_BYTES = 60 * 1024 * 1024
+
+
 @app.post("/api/download-images")
 def download_images_api(req: ImageDownloadRequest,
                          background_tasks: BackgroundTasks):
     if not req.urls:
         raise HTTPException(400, "No URLs provided")
+    urls = [normalize_url(u) for u in req.urls if u.strip()]
+    for u in urls:
+        assert_public_http_url(u)
 
-    job_id = create_job("images")
+    job_id  = create_job("images")
+    out_dir = job_dir(job_id)
+    prefix  = safe_name(req.rename_prefix, "image")
+    want    = (req.format or "jpg").lower().lstrip(".")
+    want    = "jpg" if want == "jpeg" else want
 
     def image_worker():
         try:
-            downloaded = []
-            total      = len(req.urls)
-
-            for i, url in enumerate(req.urls):
-                base_name = f"{req.rename_prefix}_{str(i + 1).zfill(3)}"
-                dest      = IMAGES_DIR / f"{base_name}.{req.format}"
-
-                counter = 1
-                while dest.exists():
-                    dest = IMAGES_DIR / f"{base_name}_{counter}.{req.format}"
-                    counter += 1
-
+            total, saved = len(urls), 0
+            for i, url in enumerate(urls):
+                if jobs.get(job_id, {}).get("status") == "cancelled":
+                    return
                 try:
-                    r = urllib.request.Request(
-                        url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(r, timeout=15) as resp:
-                        dest.write_bytes(resp.read())
-                    downloaded.append(str(dest))
+                    referer = req.referer or f"{urlparse(url).scheme}://{urlparse(url).netloc}/"
+                    r = urllib.request.Request(url, headers={
+                        "User-Agent": BROWSER_UA, "Referer": referer,
+                        "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"})
+                    with urllib.request.urlopen(r, timeout=30) as resp:
+                        data  = resp.read(MAX_IMAGE_BYTES + 1)
+                        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if len(data) > MAX_IMAGE_BYTES:
+                        raise ValueError("image larger than 60 MB")
+                    if not data:
+                        raise ValueError("empty response")
+
+                    real_ext = _IMG_EXT_BY_CT.get(ctype)
+                    if not real_ext:
+                        guess = Path(urlparse(url).path).suffix.lower().lstrip(".")
+                        real_ext = "jpg" if guess == "jpeg" else (guess if guess in _IMG_EXT_FROM_URL else "jpg")
+
+                    base = f"{prefix}_{str(i + 1).zfill(3)}"
+                    raw  = out_dir / f"{base}.{real_ext}"
+                    raw.write_bytes(data)
+
+                    # honour the format the user picked by really converting
+                    # (previously PNG bytes were just renamed to .jpg)
+                    if want not in ("original", "auto", real_ext) and want in ("jpg", "png", "webp", "gif", "bmp") \
+                            and real_ext != "svg":
+                        dest = out_dir / f"{base}.{want}"
+                        c = subprocess.run(
+                            ["ffmpeg", "-y", "-i", str(raw), "-frames:v", "1", str(dest)],
+                            capture_output=True, text=True)
+                        if c.returncode == 0 and dest.exists():
+                            raw.unlink(missing_ok=True)
+                        else:
+                            dest.unlink(missing_ok=True)   # keep the original-format file
+                    saved += 1
                 except Exception as e:
-                    # Previously a bare `except: pass` — silently swallowed
-                    # every per-image failure with zero way to debug a batch
-                    # that came back short. Now at least logged, and the
-                    # skip is still non-fatal to the rest of the batch.
                     logger.warning(f"Skipped image {url} in job {job_id}: {e}")
 
-                pct = round((i + 1) / total * 90, 1)
-                update_job(job_id, status="downloading", progress=pct,
+                update_job(job_id, status="downloading",
+                           progress=round((i + 1) / total * 90, 1),
                            message=f"Downloading {i + 1}/{total}")
 
-            if req.as_zip and downloaded:
-                zip_name = f"{req.rename_prefix}_images"
-                zip_path = IMAGES_DIR / f"{zip_name}.zip"
-
-                counter = 1
-                while zip_path.exists():
-                    zip_path = IMAGES_DIR / f"{zip_name}_{counter}.zip"
-                    counter += 1
-
-                with zipfile.ZipFile(zip_path, "w",
-                                     compression=zipfile.ZIP_DEFLATED) as zf:
-                    for f in downloaded:
-                        zf.write(f, Path(f).name)
-
-                update_job(job_id, status="done", progress=100,
-                           filename=zip_path.name, filepath=str(zip_path))
-            else:
-                update_job(job_id, status="done", progress=100,
-                           filename=f"{len(downloaded)} images",
-                           filepath=str(IMAGES_DIR))
+            if saved == 0:
+                update_job(job_id, status="error",
+                           error="None of the images could be downloaded (the site may block downloads).")
+                return
+            finalize_job(job_id, out_dir, f"{prefix}_images", force_zip=req.as_zip)
 
         except Exception as e:
             logger.exception(f"Unexpected error in image_worker for job {job_id}")
@@ -1118,22 +1348,30 @@ async def progress_stream(job_id: str):
         raise HTTPException(404, "Job not found")
 
     async def event_gen():
-        terminal = TERMINAL_STATUSES
+        last = None
+        idle = 0
         while True:
-            job = jobs.get(job_id, {})
-            yield f"data: {json.dumps(job)}\n\n"
-            if job.get("status") in terminal:
+            job = jobs.get(job_id)
+            if job is None:
+                yield f"data: {json.dumps({'id': job_id, 'status': 'error', 'progress': 0, 'error': 'Job expired'})}\n\n"
+                break
+            payload = json.dumps(job)
+            if payload != last:
+                yield f"data: {payload}\n\n"
+                last, idle = payload, 0
+            else:
+                idle += 1
+                if idle % 20 == 0:                  # ~10s keep-alive for proxies
+                    yield ": keep-alive\n\n"
+            if job.get("status") in TERMINAL_STATUSES:
                 break
             await asyncio.sleep(0.5)
 
     return StreamingResponse(
         event_gen(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control":   "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection":      "keep-alive",
-        },
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"},
     )
 
 
@@ -1142,23 +1380,32 @@ async def progress_stream(job_id: str):
 def cancel_job(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Job not found")
-    update_job(job_id, status="cancelled")
+    if jobs[job_id].get("status") not in TERMINAL_STATUSES:
+        jobs[job_id]["status"] = "cancelled"
+        jobs[job_id]["message"] = "Cancelled"
     return {"ok": True}
 
 
-# ── Open folder (local only, no-op on HF) ────
+# ── Open folder (only meaningful when running on your own computer) ──
 @app.get("/api/open-folder")
-def open_folder(path: str = ""):
-    target = str(path) if path and Path(path).exists() else str(BASE_DIR)
-    if Path(target).is_file():
-        target = str(Path(target).parent)
+def open_folder(request: Request, path: str = ""):
+    client = request.client.host if request.client else ""
+    if client not in ("127.0.0.1", "::1", "localhost"):
+        return {"ok": False, "detail": "Only available when running locally"}
+    base   = BASE_DIR.resolve()
+    target = Path(path).resolve() if path else base
+    # only ever open things inside our own storage directory
+    if not target.exists() or (target != base and base not in target.parents):
+        target = base
+    if target.is_file():
+        target = target.parent
     try:
         if platform.system() == "Windows":
-            os.startfile(target)
+            os.startfile(str(target))
         elif platform.system() == "Darwin":
-            subprocess.Popen(["open", target])
+            subprocess.Popen(["open", str(target)])
         else:
-            subprocess.Popen(["xdg-open", target])
+            subprocess.Popen(["xdg-open", str(target)])
     except Exception as e:
         logger.warning(f"Could not open folder {target}: {e}")
     return {"ok": True}
@@ -1168,20 +1415,15 @@ def open_folder(path: str = ""):
 @app.post("/api/update-ytdlp")
 def update_ytdlp():
     try:
-        # BUG FIX: bare "pip" can resolve to a different Python installation
-        # than the one actually running this app (common on Render/HF
-        # Spaces with multiple Python versions on PATH), so an "update"
-        # could silently patch the wrong interpreter and have zero effect
-        # on the yt-dlp actually used here. `sys.executable -m pip`
-        # guarantees it targets the exact interpreter running this process.
+        before = yt_dlp.version.__version__
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
-            capture_output=True, text=True, timeout=120,
+            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"],
+            capture_output=True, text=True, timeout=180,
         )
         if result.returncode != 0:
-            raise HTTPException(500, result.stderr[-500:] or "pip install failed")
+            raise HTTPException(500, (result.stderr or "pip install failed")[-400:])
         return {
-            "message": "yt-dlp updated successfully!",
+            "message": f"yt-dlp updated (was {before}). Restart the server for the new version to take effect.",
             "output":  result.stdout[-300:],
         }
     except HTTPException:
@@ -1203,24 +1445,21 @@ async def enhance_video(
     if not file.filename:
         raise HTTPException(400, "No file provided")
 
-    job_id = create_job("enhance")
-    suffix = Path(file.filename).suffix or ".mp4"
+    job_id  = create_job("enhance")
+    out_dir = job_dir(job_id)
+    suffix  = Path(file.filename).suffix or ".mp4"
     input_path = UPLOADS_DIR / f"{job_id}_input{suffix}"
-    input_path.write_bytes(await file.read())
+    with open(input_path, "wb") as f:
+        shutil.copyfileobj(file.file, f, 1024 * 1024)
 
-    stem        = Path(file.filename).stem
-    out_path    = VIDEOS_DIR / f"{stem}_enhanced.{output_format}"
-    counter     = 1
-    while out_path.exists():
-        out_path = VIDEOS_DIR / f"{stem}_enhanced_{counter}.{output_format}"
-        counter += 1
+    output_format = re.sub(r"[^a-z0-9]", "", output_format.lower()) or "mp4"
+    out_path = out_dir / f"{safe_name(Path(file.filename).stem, 'video')}_enhanced.{output_format}"
 
     update_job(job_id, message="Starting enhancement...",
                filename=out_path.name, filepath=str(out_path))
 
     background_tasks.add_task(
-        _enhance_worker, job_id,
-        str(input_path), str(out_path),
+        _enhance_worker, job_id, str(input_path), str(out_path),
         level, resolution, output_format, keep_original == "1",
     )
     return {"job_id": job_id}
@@ -1238,14 +1477,27 @@ def delete_job(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Job not found")
     del jobs[job_id]
+    _remove_job_files(job_id)
     return {"ok": True}
 
+
+# ─────────────────────────────────────────────
+#  SERVE THE FRONTEND TOO
+#  If frontend/index.html sits next to this file, the backend serves it at
+#  "/". Then `python app.py` + http://localhost:8000 is a complete app
+#  (same origin → no CORS, no API URL to configure), and the same works for
+#  a single-service deployment on Render.
+# ─────────────────────────────────────────────
+FRONTEND_INDEX = Path(__file__).parent / "frontend" / "index.html"
+
+if FRONTEND_INDEX.exists():
+    @app.get("/", include_in_schema=False)
+    def serve_frontend():
+        return FileResponse(str(FRONTEND_INDEX), media_type="text/html")
 
 
 # ─────────────────────────────────────────────
 #  ENTRYPOINT
-#  Render uses the PORT environment variable.
-#  Local dev can use any port (defaults to 8000).
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn

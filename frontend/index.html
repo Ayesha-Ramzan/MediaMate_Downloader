@@ -288,7 +288,7 @@
     /* Content wrapper */
     .content {
       padding:   28px;
-      max-width: 920px;
+      max-width: 1180px;
       width:     100%;
       margin:    0 auto;
     }
@@ -458,9 +458,9 @@
       min-width:     0;
     }
     .video-preview-card .vp-media {
-      width:         64px;
-      height:        36px;
-      border-radius: 6px;
+      width:         176px;
+      height:        99px;
+      border-radius: 8px;
       background:    var(--border);
       flex-shrink:   0;
       overflow:      hidden;
@@ -472,7 +472,7 @@
       display:    block;
     }
     .video-preview-card .vp-info  { flex: 1; min-width: 0; }
-    .video-preview-card .vp-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .video-preview-card .vp-title { font-size: 15px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .video-preview-card .vp-meta  { font-size: 11px; color: var(--text2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .video-preview-card.vp-error         { border-color: var(--accent3); }
     .video-preview-card.vp-error .vp-title { color: var(--accent3); }
@@ -487,6 +487,7 @@
     }
     .video-preview-card.vp-has-embed .vp-media {
       width:         100%;
+      max-width:     560px;
       height:        auto;
       aspect-ratio:  16 / 9;
       border-radius: 8px;
@@ -750,7 +751,7 @@
       transition:  background .15s;
     }
     .playlist-video-item:hover  { background: var(--surface2); }
-    .playlist-video-item img    { width: 80px; height: 45px; object-fit: cover; border-radius: 6px; background: var(--border); flex-shrink: 0; }
+    .playlist-video-item img    { width: 160px; height: 90px; object-fit: cover; border-radius: 6px; background: var(--border); flex-shrink: 0; }
     .playlist-video-item .pv-info  { flex: 1; min-width: 0; }
     .playlist-video-item .pv-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-body); }
     .playlist-video-item .pv-dur   { font-size: 11px; color: var(--text2); font-family: var(--font-body); }
@@ -939,10 +940,10 @@
        centered on the page with no stray empty space. */
     .home-cards {
       display:               grid;
-      grid-template-columns: repeat(2, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
       gap:                   18px;
-      max-width:             720px;
-      margin:                0 auto 28px;
+      max-width:             none;
+      margin:                0 0 28px;
     }
 
     .home-card {
@@ -1186,8 +1187,7 @@
         <button id="video-download-btn"
                 class="btn btn-primary"
                 style="width:100%; justify-content:center; padding:14px; font-size:15px"
-                onclick="startVideoDownload()"
-                disabled>
+                onclick="startVideoDownload()">
           ⬇️ Download Videos
         </button>
 
@@ -1405,6 +1405,7 @@
             <div class="field" style="flex:1">
               <label>Save Format</label>
               <select class="input" id="img-format">
+                <option value="original">Original (keep as is)</option>
                 <option value="jpg">JPG</option>
                 <option value="png">PNG</option>
                 <option value="webp">WEBP</option>
@@ -1521,14 +1522,23 @@
     // This will be replaced by the build script with the actual API URL
     const API_BASE = "{{API_BASE_URL}}";
 
-    // Fallback if API_BASE wasn't replaced by build script
-    // (for development without build step)
-    let finalApiBase = API_BASE;
-    if (finalApiBase === "{{API_BASE_URL}}" || !finalApiBase) {
-      const IS_LOCAL = location.hostname === "localhost" || location.hostname === "127.0.0.1";
-      finalApiBase = IS_LOCAL ? "" : window.location.origin;
-    }
-    const API_ENDPOINT = finalApiBase;
+    const IS_LOCAL = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+
+    // Which backend to talk to (first match wins):
+    //   1. ?api=https://your-backend.onrender.com  (saved in the browser, so
+    //      you can fix a wrong/missing URL without rebuilding the site)
+    //   2. the URL injected at build time (REACT_APP_API_BASE / API_BASE_URL)
+    //   3. same origin — correct when the backend itself serves this page
+    //      (python app.py → http://localhost:8000, or a single Render service)
+    (function () {
+      const q = new URLSearchParams(location.search).get('api');
+      if (q !== null) {
+        try { q ? localStorage.setItem('mm_api', q) : localStorage.removeItem('mm_api'); } catch {}
+      }
+    })();
+    const API_OVERRIDE = (() => { try { return localStorage.getItem('mm_api') || ''; } catch { return ''; } })();
+    const API_BUILT    = (API_BASE === "{{API_BASE_URL}}") ? "" : API_BASE;
+    const API_ENDPOINT = (API_OVERRIDE || API_BUILT || "").replace(/\/+$/, '');
 
 
     /* ─────────────────────────────────────────────
@@ -1554,7 +1564,8 @@
   addUrlField('image-urls', 'image');
   fetchAppInfo();
 
-  if (!IS_LOCAL) {
+  if (!IS_LOCAL || API_ENDPOINT) {
+    // "Open folder" only makes sense when the backend runs on this computer
     document.querySelectorAll('button[onclick*="openFolder"]').forEach(btn => {
       btn.style.display = 'none';
     });
@@ -1764,9 +1775,9 @@
     }
 
     function updateVideoDownloadBtnState() {
-      // Enabled once at least one URL has a successful preview.
-      const hasSuccessfulPreview = Object.values(state.videoPreviews).some(Boolean);
-      document.getElementById('video-download-btn').disabled = !hasSuccessfulPreview;
+      // The preview ("Fetch") is optional — the Download button is always
+      // usable; startVideoDownload() validates that a link was entered.
+      document.getElementById('video-download-btn').disabled = false;
     }
 
 
@@ -1790,24 +1801,25 @@
 
       card.innerHTML = `
         <div class="progress-header">
-          <span>${job.filename ? '📄 ' + job.filename.slice(0, 50) : (job.message || 'Processing...')}</span>
+          <span>${job.filename ? '📄 ' + escHtml(job.filename.slice(0, 60)) : escHtml(job.message || 'Processing...')}</span>
           ${badge}
         </div>
         <div class="progress-bar-wrap">
           <div class="progress-bar ${barClass}" style="width:${pct}%"></div>
         </div>
         <div class="progress-meta">
-          <span>📊 ${pct.toFixed(1)}%</span>
-          ${job.speed    ? `<span>⚡ ${job.speed}</span>`          : ''}
-          ${job.eta      ? `<span>⏱️ ETA: ${job.eta}</span>`      : ''}
-          ${job.filesize ? `<span>💾 ${job.filesize}</span>`       : ''}
-          ${job.error    ? `<span style="color:var(--accent3)">❌ ${job.error.slice(0, 100)}</span>` : ''}
+          <span>📊 ${Number(pct).toFixed(1)}%</span>
+          ${job.speed    ? `<span>⚡ ${escHtml(job.speed)}</span>`   : ''}
+          ${job.eta      ? `<span>⏱️ ETA: ${escHtml(job.eta)}</span>` : ''}
+          ${job.filesize ? `<span>💾 ${escHtml(job.filesize)}</span>`  : ''}
+          ${job.error    ? `<span style="color:var(--accent3)">❌ ${escHtml(job.error.slice(0, 400))}</span>` : ''}
         </div>
         ${job.status !== 'done' && job.status !== 'error' && job.status !== 'cancelled'
           ? `<button class="btn btn-danger btn-sm" style="margin-top:8px" onclick="cancelJob('${job.id}')">⏹ Cancel</button>`
           : ''}
         ${job.status === 'done' && job.filepath
-          ? `<button class="btn btn-secondary btn-sm" style="margin-top:8px" onclick="openFolder('${job.filepath}')">📂 Open Folder</button>`
+          ? `<button class="btn btn-primary btn-sm" style="margin-top:8px" onclick="triggerBrowserDownload('${job.id}')">⬇️ Save file</button>
+             <button class="btn btn-secondary btn-sm" style="margin-top:8px" data-path="${escHtml(job.filepath)}" onclick="openFolder(this.dataset.path)">📂 Open Folder</button>`
           : ''}
       `;
 
@@ -1829,15 +1841,31 @@
     function listenProgress(jobId, areaId, onDone) {
       const es = new EventSource(`${API_ENDPOINT}/api/progress/${jobId}`);
 
+      let finished = false;
+      let errors   = 0;
+
+      es.onerror = () => {
+        // EventSource auto-reconnects on a hiccup; only give up if it stays down.
+        if (finished) return;
+        if (++errors >= 4 || es.readyState === EventSource.CLOSED) {
+          es.close();
+          renderProgress(areaId, { id: jobId, status: 'error', progress: 0,
+            error: 'Lost connection to the server. Is the backend running / is the API URL correct?' });
+          showToast('Lost connection to the server', 'error');
+        }
+      };
+
       es.onmessage = e => {
+        errors = 0;
         const job = JSON.parse(e.data);
         renderProgress(areaId, job, onDone);
 
         if (['done', 'error', 'cancelled'].includes(job.status)) {
+          finished = true;
           es.close();
           if (job.status === 'done') {
             showToast('Download complete! ✅', 'success');
-            if (job.filepath && job.type !== 'playlist') triggerBrowserDownload(job.id);
+            if (job.filepath) triggerBrowserDownload(job.id);
           }
           if (job.status === 'error') showToast(job.error || 'Download failed', 'error');
         }
@@ -1911,10 +1939,8 @@
 
       try {
         showToast('Starting conversion...', 'info', 2000);
-        const res  = await fetch(API_ENDPOINT + '/api/convert', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (data.job_id) listenProgress(data.job_id, 'convert-progress-area');
-        else showToast(data.detail || 'Error', 'error');
+        const data = await apiFetch('/api/convert', fd, 'POST');
+        listenProgress(data.job_id, 'convert-progress-area');
       } catch(e) {
         showToast(e.message, 'error');
       }
@@ -2036,6 +2062,7 @@
       try {
         const data = await apiFetch('/api/extract-images', { url: urls[0] });
         state.extractedImages = data.images;
+        state.imagePage       = data.page || urls[0];
         state.selectedImages  = new Set(data.images.map((_, i) => i));
 
         const grid = document.getElementById('image-thumb-grid');
@@ -2099,6 +2126,7 @@
         format:        document.getElementById('img-format').value,
         rename_prefix: document.getElementById('img-rename').value || 'image',
         as_zip:        document.getElementById('img-zip').checked,
+        referer:       state.imagePage || '',
       };
 
       try {
@@ -2145,10 +2173,11 @@
           <span class="history-icon">${icons[j.type] || '📁'}</span>
           <div class="history-info">
             <div class="name">${escHtml(j.filename || 'Download')}</div>
-            <div class="path">${escHtml(j.filepath || '')}</div>
+            <div class="path">${IS_LOCAL && !API_ENDPOINT ? escHtml(j.filepath || '') : ''}</div>
           </div>
           <div class="history-actions">
-            ${j.filepath ? `<button class="btn btn-secondary btn-sm" onclick="openFolder('${escHtml(j.filepath)}')">📂</button>` : ''}
+            ${j.filepath ? `<button class="btn btn-primary btn-sm" title="Save again (kept 2 hours)" onclick="triggerBrowserDownload('${escHtml(j.id)}')">⬇️</button>
+            <button class="btn btn-secondary btn-sm" data-path="${escHtml(j.filepath)}" onclick="openFolder(this.dataset.path)">📂</button>` : ''}
           </div>
         </div>`
       ).join('');
@@ -2178,11 +2207,20 @@
     }
 
     async function fetchAppInfo() {
+      const box = document.getElementById('app-info');
       try {
         const data = await apiFetch('/api/info', null, 'GET');
-        document.getElementById('app-info').innerHTML =
-          `MediaMate v${data.version} · yt-dlp ${data.ytdlp_version} · ${data.platform}<br>📂 ${data.base_dir}`;
-      } catch {}
+        const warn = [];
+        if (data.ffmpeg === false)  warn.push('FFmpeg is missing on the server — merging/converting will fail');
+        if (data.ytdlp_age_days > 45) warn.push(`yt-dlp is ${data.ytdlp_age_days} days old — click “Update yt-dlp” (sites change often)`);
+        box.innerHTML =
+          `MediaMate v${escHtml(data.version)} · yt-dlp ${escHtml(data.ytdlp_version)} · ${escHtml(data.platform)}` +
+          (IS_LOCAL && !API_ENDPOINT ? `<br>📂 ${escHtml(data.base_dir)}` : '') +
+          warn.map(w => `<br><span style="color:var(--accent3)">⚠️ ${escHtml(w)}</span>`).join('');
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--accent3)">⚠️ ${escHtml(e.message)}</span>`;
+        showToast(e.message, 'error', 8000);
+      }
     }
 
     function formatDuration(s) {
@@ -2199,9 +2237,32 @@
         headers: body && !(body instanceof FormData) ? { 'Content-Type': 'application/json' } : {},
         body:    body && !(body instanceof FormData) ? JSON.stringify(body) : body,
       };
-       const res  = await fetch(API_ENDPOINT + path, opts)
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || data.message || 'Request failed');
+
+      let res;
+      try {
+        res = await fetch(API_ENDPOINT + path, opts);
+      } catch (e) {
+        throw new Error(
+          'Cannot reach the backend' + (API_ENDPOINT ? ` (${API_ENDPOINT})` : '') +
+          '. Make sure the server is running and the API URL is correct.');
+      }
+
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch {}
+
+      if (!data) {
+        // e.g. a Vercel/HTML 404 page: the site is not talking to the backend
+        throw new Error(
+          res.ok ? 'Unexpected response from the server.'
+                 : `Backend not found (HTTP ${res.status}). Open this page once with ?api=https://YOUR-BACKEND-URL to set the API address.`);
+      }
+      if (!res.ok) {
+        const d = data.detail;
+        throw new Error(typeof d === 'string' ? d
+          : Array.isArray(d) ? d.map(x => x.msg).join('; ')
+          : (data.message || 'Request failed'));
+      }
       return data;
     }
 

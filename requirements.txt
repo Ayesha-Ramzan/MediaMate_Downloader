@@ -5,3 +5,4 @@ pydantic>=2.7
 # [default] = yt-dlp-ejs (YouTube JS challenge solver), curl-cffi = browser impersonation.
 # Keep yt-dlp fresh: sites change constantly (pip install -U "yt-dlp[default,curl-cffi]")
 yt-dlp[default,curl-cffi]
+imageio-ffmpeg

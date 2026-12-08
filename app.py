@@ -20,6 +20,14 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 
 import yt_dlp
+
+# Vercel has no system ffmpeg: expose the bundled binary as "ffmpeg" on PATH
+if os.environ.get("VERCEL"):
+    import imageio_ffmpeg
+    os.makedirs("/tmp/bin", exist_ok=True)
+    if not os.path.exists("/tmp/bin/ffmpeg"):
+        os.symlink(imageio_ffmpeg.get_ffmpeg_exe(), "/tmp/bin/ffmpeg")
+    os.environ["PATH"] += os.pathsep + "/tmp/bin"
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware

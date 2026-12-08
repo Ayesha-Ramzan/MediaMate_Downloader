@@ -2,6 +2,37 @@
 
 A full-stack application for downloading media from YouTube, TikTok, Instagram, and other platforms. Production-ready for deployment on Vercel (frontend) and Render (backend).
 
+## How to use
+
+Live app: https://media-mate-downloader.vercel.app
+
+Paste a link, pick a format and quality, then download.
+
+| Source | Live app (Vercel) | Localhost |
+|---|---|---|
+| Dailymotion, SoundCloud, direct file links | Works | Works |
+| YouTube | **Does not work** | Works |
+| TikTok | **Does not work** (broken file) | Works |
+
+Tested in December 2026. Other sites have not been verified. YouTube blocks cloud servers with a "confirm you're not a bot" check, so **to download YouTube videos, run the app on your own computer**.
+
+Other limits of the live app: file uploads (Convert / Enhance) are limited to about 4.5 MB, long downloads can time out, and a job can occasionally be lost ("Job not found"). If that happens, retry or use localhost.
+
+### Run on localhost
+
+Install Python, FFmpeg, and Deno or Node first.
+
+```bash
+git clone https://github.com/Ayesha-Ramzan/MediaMate_Downloader
+cd MediaMate_Downloader
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+```
+
+Open http://localhost:8000
+
 ##  Features
 
 - **Multi-platform Downloads**: YouTube, TikTok, Instagram, Twitter/X, Facebook, Vimeo, LinkedIn

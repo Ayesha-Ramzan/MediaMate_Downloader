@@ -6,6 +6,8 @@ A full-stack application for downloading media from YouTube, TikTok, Instagram, 
 
 Live app: https://media-mate-downloader.vercel.app
 
+![MediaMate home screen](screenshots/home.png)
+
 Paste a link, pick a format and quality, then download.
 
 | Source | Live app (Vercel) | Localhost |

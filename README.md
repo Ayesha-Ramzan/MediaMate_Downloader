@@ -14,7 +14,7 @@ Paste a link, pick a format and quality, then download.
 |---|---|---|
 | Dailymotion, SoundCloud, direct file links | Works | Works |
 | YouTube | **Does not work** | Works |
-| TikTok | **Does not work** (broken file) | Works |
+| TikTok | **Unreliable** (often a broken file) | Works |
 
 Tested in December 2026. Other sites have not been verified. YouTube blocks cloud servers with a "confirm you're not a bot" check, so **to download YouTube videos, run the app on your own computer**.
 
